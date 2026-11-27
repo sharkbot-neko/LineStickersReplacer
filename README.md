@@ -1,0 +1,2 @@
+# LineStickersReplacer
+某チャットアプリのスタンプを抽出、置き換えできるアプリ
