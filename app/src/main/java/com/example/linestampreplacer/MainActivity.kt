@@ -31,13 +31,13 @@ import rikka.shizuku.Shizuku
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
-import java.util.LinkedHashSet
 import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private val requestCode = 1001
+    private val pageSize = 24
     private val uiHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "sticker-actions") }
 
@@ -46,6 +46,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var saveRootInput: EditText
     private lateinit var searchInput: EditText
     private lateinit var selectionCount: TextView
+    private lateinit var pageInfo: TextView
+    private lateinit var prevPageButton: Button
+    private lateinit var nextPageButton: Button
     private lateinit var backupCheck: CheckBox
     private lateinit var convertCheck: CheckBox
     private lateinit var stickerGrid: RecyclerView
@@ -56,18 +59,23 @@ class MainActivity : AppCompatActivity() {
     private var permissionRequestSent = false
     private lateinit var serviceArgs: Shizuku.UserServiceArgs
 
-    private val allItems = mutableListOf<StickerFile>()
+    // 現在ページのアイテムだけを保持する（全件はメモリに載せない）
     private val itemsByPath = LinkedHashMap<String, StickerFile>()
-    private val selectedPaths = LinkedHashSet<String>()
-    private var pendingReplaceTarget: StickerFile? = null
+    // ページをまたいで選択を保持するため、選択したアイテムだけは別途保持する
+    private val selectedFiles = LinkedHashMap<String, StickerFile>()
+    private var currentPage = 1
+    private var totalPages = 1
+    private var totalFiles = 0
+    private var loadGeneration = 0
+    private val pendingReplaceTargets = mutableListOf<StickerFile>()
 
     private lateinit var adapter: StickerAdapter
     private lateinit var thumbnails: ThumbnailLoader
     private var progressDialog: AlertDialog? = null
 
     private val replaceLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) onReplacementPicked(uri)
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) onReplacementPicked(uris)
         }
 
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { code, result ->
@@ -100,7 +108,7 @@ class MainActivity : AppCompatActivity() {
                 shell = IRemoteShellService.Stub.asInterface(binder)
                 shellClient = shell?.let { ShellClient(it) }
                 setStatus("Shizuku 接続済み (uid=${Shizuku.getUid()})")
-                refreshList()
+                loadPage()
             } else {
                 setStatus("シェルサービスの接続に失敗しました")
             }
@@ -130,6 +138,9 @@ class MainActivity : AppCompatActivity() {
         saveRootInput = findViewById(R.id.saveRootInput)
         searchInput = findViewById(R.id.searchInput)
         selectionCount = findViewById(R.id.selectionCount)
+        pageInfo = findViewById(R.id.pageInfo)
+        prevPageButton = findViewById(R.id.prevPageButton)
+        nextPageButton = findViewById(R.id.nextPageButton)
         backupCheck = findViewById(R.id.backupCheck)
         convertCheck = findViewById(R.id.convertCheck)
         stickerGrid = findViewById(R.id.stickerGrid)
@@ -157,7 +168,23 @@ class MainActivity : AppCompatActivity() {
             .tag("line_stamp_replacer_shell")
             .version(1)
 
-        findViewById<Button>(R.id.refreshButton).setOnClickListener { refreshList() }
+        findViewById<Button>(R.id.refreshButton).setOnClickListener {
+            currentPage = 1
+            selectedFiles.clear()
+            loadPage()
+        }
+        prevPageButton.setOnClickListener {
+            if (currentPage > 1) {
+                currentPage--
+                loadPage()
+            }
+        }
+        nextPageButton.setOnClickListener {
+            if (currentPage < totalPages) {
+                currentPage++
+                loadPage()
+            }
+        }
         findViewById<Button>(R.id.selectAllButton).setOnClickListener { selectAll() }
         findViewById<Button>(R.id.clearButton).setOnClickListener { clearSelection() }
         findViewById<Button>(R.id.saveButton).setOnClickListener { saveSelected() }
@@ -166,7 +193,10 @@ class MainActivity : AppCompatActivity() {
         searchInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) = applyFilter()
+            override fun afterTextChanged(s: Editable?) {
+                currentPage = 1
+                loadPage()
+            }
         })
 
         Shizuku.addRequestPermissionResultListener(permissionListener)
@@ -240,7 +270,8 @@ class MainActivity : AppCompatActivity() {
 
     // ---- 一覧 ----------------------------------------------------------------
 
-    private fun refreshList() {
+    /** 現在ページに必要なファイル名だけを shell で取得し、画像はこのページ分だけ読み込む */
+    private fun loadPage() {
         val client = shellClient
         if (client == null) {
             toast("Shizuku のシェルサービスに接続されていません")
@@ -248,32 +279,58 @@ class MainActivity : AppCompatActivity() {
         }
 
         val root = linePathInput.text.toString().trim().trimEnd('/')
-        showProgress("スタンプ一覧を読み込み中...")
+        val query = searchInput.text.toString().trim()
+        val generation = ++loadGeneration
+        setStatus("ページを読み込み中...")
+
         ioExecutor.execute {
             try {
-                val command =
-                    "find ${shellQuote(root)} -type f | while IFS= read -r f; do stat -c '%s|%Y|%n' \"\$f\"; done"
+                val total = client.execOk("${baseFindCommand(root, query)} | wc -l")
+                    .trim().toIntOrNull() ?: 0
+                val pages = maxOf(1, (total + pageSize - 1) / pageSize)
+                val page = minOf(currentPage, pages)
+                val start = (page - 1) * pageSize + 1
+                val end = page * pageSize
+                val command = "${baseFindCommand(root, query)} | sort | sed -n '${start},${end}p' | " +
+                        "while IFS= read -r f; do stat -c '%s|%Y|%n' \"\$f\"; done"
                 val output = client.execOk(command)
-                val parsed = output.lineSequence().mapNotNull { line -> parseSticker(line, root) }.toList()
-                    .sortedBy { it.relativePath }
+                val parsed = output.lineSequence().mapNotNull { parseSticker(it, root) }.toList()
+
+                // 検索入力やページ移動が連続した場合、古い結果は捨てる
+                if (generation != loadGeneration) return@execute
 
                 uiHandler.post {
-                    allItems.clear()
-                    allItems.addAll(parsed)
+                    if (generation != loadGeneration) return@post
+                    currentPage = page
+                    totalPages = pages
+                    totalFiles = total
                     itemsByPath.clear()
                     parsed.forEach { itemsByPath[it.path] = it }
-                    selectedPaths.retainAll(itemsByPath.keys)
-                    thumbnails.reset()
-                    applyFilter()
-                    setStatus("接続済み (uid=${Shizuku.getUid()}) / ${parsed.size} 件の画像")
+                    thumbnails.preparePage(parsed)
+                    // ここで新しいページを渡す（古い displayedItems を再送信すると一覧が空になる）
+                    adapter.submit(parsed, selectedFiles.keys)
+                    updateSelectionCount()
+                    updatePageInfo()
+                    setStatus("接続済み (uid=${Shizuku.getUid()}) / 全 $totalFiles 件")
                 }
             } catch (t: Throwable) {
-                val message = "読み込み失敗: ${t.message ?: t}"
-                uiHandler.post { setStatus(message); toast(message) }
-            } finally {
-                uiHandler.post { dismissProgress() }
+                if (generation == loadGeneration) {
+                    val message = "読み込み失敗: ${t.message ?: t}"
+                    uiHandler.post { setStatus(message); toast(message) }
+                }
             }
         }
+    }
+
+    private fun baseFindCommand(root: String, query: String): String {
+        val find = "find ${shellQuote(root)} -type f"
+        return if (query.isEmpty()) find else "$find | grep -i -F -- ${shellQuote(query)}"
+    }
+
+    private fun updatePageInfo() {
+        pageInfo.text = "ページ $currentPage / $totalPages (全 $totalFiles 件)"
+        prevPageButton.isEnabled = currentPage > 1
+        nextPageButton.isEnabled = currentPage < totalPages
     }
 
     private fun parseSticker(line: String, root: String): StickerFile? {
@@ -293,40 +350,32 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun applyFilter() {
-        val query = searchInput.text.toString().trim()
-        val visible = if (query.isEmpty()) {
-            allItems.toList()
-        } else {
-            allItems.filter { it.relativePath.contains(query, ignoreCase = true) }
-        }
-        adapter.submit(visible, selectedPaths)
+    private fun refreshAdapterSelection() {
+        adapter.submit(adapter.displayedItems(), selectedFiles.keys)
         updateSelectionCount()
     }
 
     private fun updateSelectionCount() {
-        selectionCount.text = "選択: ${selectedPaths.size}"
+        selectionCount.text = "選択: ${selectedFiles.size}"
     }
 
     private fun toggleSelection(path: String) {
-        if (!selectedPaths.add(path)) selectedPaths.remove(path)
-        adapter.submit(adapter.displayedItems(), selectedPaths)
-        updateSelectionCount()
+        val item = itemsByPath[path] ?: return
+        if (selectedFiles.containsKey(path)) selectedFiles.remove(path) else selectedFiles[path] = item
+        refreshAdapterSelection()
     }
 
     private fun selectAll() {
-        adapter.displayedItems().forEach { selectedPaths.add(it.path) }
-        adapter.submit(adapter.displayedItems(), selectedPaths)
-        updateSelectionCount()
+        adapter.displayedItems().forEach { selectedFiles[it.path] = it }
+        refreshAdapterSelection()
     }
 
     private fun clearSelection() {
-        selectedPaths.clear()
-        adapter.submit(adapter.displayedItems(), selectedPaths)
-        updateSelectionCount()
+        selectedFiles.clear()
+        refreshAdapterSelection()
     }
 
-    private fun selectedItems(): List<StickerFile> = selectedPaths.mapNotNull { itemsByPath[it] }
+    private fun selectedItems(): List<StickerFile> = selectedFiles.values.toList()
 
     // ---- 保存 ----------------------------------------------------------------
 
@@ -359,43 +408,53 @@ class MainActivity : AppCompatActivity() {
     // ---- 置き換え -------------------------------------------------------------
 
     private fun pickReplacement() {
-        val target = selectedItems().singleOrNull()
-        if (target == null) {
-            toast("置き換える画像を 1 つだけ選択してください")
+        val targets = selectedItems()
+        if (targets.isEmpty()) {
+            toast("置き換える画像を選択してください")
             return
         }
-        pendingReplaceTarget = target
+        pendingReplaceTargets.clear()
+        pendingReplaceTargets.addAll(targets)
         replaceLauncher.launch(arrayOf("image/*"))
     }
 
-    private fun onReplacementPicked(uri: Uri) {
-        val target = pendingReplaceTarget ?: return
-        pendingReplaceTarget = null
+    private fun onReplacementPicked(uris: List<Uri>) {
+        val targets = pendingReplaceTargets.toList()
+        pendingReplaceTargets.clear()
+        if (targets.isEmpty()) return
+
+        // 1 枚なら全対象に適用、同数なら順番に対応付ける
+        if (uris.size != 1 && uris.size != targets.size) {
+            toast("画像は 1 枚、または置き換え先と同数（${targets.size} 枚）を選択してください")
+            return
+        }
 
         val incomingDir = File(getExternalFilesDir(null), "incoming").apply { mkdirs() }
-        val raw = File(incomingDir, "replacement_raw")
-        val converted = File(incomingDir, "replacement_512.png")
+        incomingDir.listFiles()?.forEach { if (it.isFile) it.delete() }
         val convert = convertCheck.isChecked
+        val backup = backupCheck.isChecked
 
         ioExecutor.execute {
             try {
-                contentResolver.openInputStream(uri)?.use { input ->
-                    raw.outputStream().use { output -> input.copyTo(output) }
-                } ?: throw IllegalStateException("画像を読み込めませんでした")
+                val prepared = uris.mapIndexed { index, uri ->
+                    val raw = File(incomingDir, "replacement_${index}_raw")
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        raw.outputStream().use { output -> input.copyTo(output) }
+                    } ?: throw IllegalStateException("画像を読み込めませんでした (${index + 1} 枚目)")
 
-                val source = if (convert) {
+                    if (!convert) return@mapIndexed raw
+
                     val original = BitmapFactory.decodeFile(raw.path)
-                        ?: throw IllegalStateException("画像をデコードできませんでした")
+                        ?: throw IllegalStateException("画像をデコードできませんでした (${index + 1} 枚目)")
                     val scaled = Bitmap.createScaledBitmap(original, 512, 512, true)
-                    scaled.compress(Bitmap.CompressFormat.PNG, 100, converted.outputStream())
+                    val out = File(incomingDir, "replacement_${index}_512.png")
+                    out.outputStream().use { scaled.compress(Bitmap.CompressFormat.PNG, 100, it) }
                     original.recycle()
                     scaled.recycle()
-                    converted
-                } else {
-                    raw
+                    out
                 }
-
-                uiHandler.post { confirmReplace(target, source) }
+                val sources = if (prepared.size == 1) List(targets.size) { prepared[0] } else prepared
+                uiHandler.post { confirmReplace(targets, sources, convert, backup) }
             } catch (t: Throwable) {
                 val message = "画像の準備に失敗: ${t.message}"
                 uiHandler.post { setStatus(message); toast(message) }
@@ -403,44 +462,69 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun confirmReplace(target: StickerFile, source: File) {
-        val backup = backupCheck.isChecked
+    private fun confirmReplace(
+        targets: List<StickerFile>,
+        sources: List<File>,
+        converted: Boolean,
+        backup: Boolean
+    ) {
+        val sameImage = sources.distinctBy { it.path }.size == 1
         val message = buildString {
-            append("「${target.relativePath}」を置き換えます。\n")
-            append("元の画像: ${formatSize(target.size)}\n")
+            append("${targets.size} 件の画像を置き換えます。\n")
+            if (sameImage) {
+                append("選択した 1 枚をすべてに適用します。\n")
+            } else {
+                append("選択した ${sources.size} 枚を選択順に対応付けます。\n")
+            }
+            if (targets.size <= 8) {
+                targets.forEachIndexed { index, target ->
+                    val mapping = if (sameImage) "" else " ← 選択画像 ${index + 1}"
+                    append("${index + 1}. ${target.relativePath}$mapping\n")
+                }
+            } else {
+                append("例: ${targets.first().relativePath} ほか ${targets.size - 1} 件\n")
+            }
             if (backup) append("置き換え前にバックアップを作成します。\n")
-            if (convertCheck.isChecked) append("選択画像を 512x512 PNG に変換します。")
+            if (converted) append("選択画像を 512x512 PNG に変換します。")
         }
         AlertDialog.Builder(this)
             .setTitle("画像を置き換え")
             .setMessage(message)
-            .setPositiveButton("実行") { _, _ -> doReplace(target, source) }
+            .setPositiveButton("実行") { _, _ -> doReplace(targets, sources, backup) }
             .setNegativeButton("キャンセル", null)
             .show()
     }
 
-    private fun doReplace(target: StickerFile, source: File) {
+    private fun doReplace(targets: List<StickerFile>, sources: List<File>, backup: Boolean) {
         val saveRoot = saveRootInput.text.toString().trim().trimEnd('/')
-        val backup = backupCheck.isChecked
+        if (backup && saveRoot.isEmpty()) {
+            toast("バックアップ先の保存先を入力してください")
+            return
+        }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val backupPath = "$saveRoot/backup/$stamp/${target.pack}/${target.name}"
 
         runBackground(
-            message = "置き換え中...",
+            message = "${targets.size} 件を置き換え中...",
             action = {
                 val script = StringBuilder("set -e\n")
-                script.append("test -f ${shellQuote(target.path)}\n")
-                if (backup) {
-                    script.append("mkdir -p ${shellQuote(backupPath.substringBeforeLast('/'))}\n")
-                    script.append("cp ${shellQuote(target.path)} ${shellQuote(backupPath)}\n")
+                // 先に全対象の存在を確認し、途中で失敗して半分だけ置き換わるのを防ぐ
+                targets.forEach { script.append("test -f ${shellQuote(it.path)}\n") }
+                targets.forEachIndexed { index, target ->
+                    val source = sources[index]
+                    val backupPath = "$saveRoot/backup/$stamp/${target.pack}/${target.name}"
+                    if (backup) {
+                        script.append("mkdir -p ${shellQuote(backupPath.substringBeforeLast('/'))}\n")
+                        script.append("cp ${shellQuote(target.path)} ${shellQuote(backupPath)}\n")
+                    }
+                    script.append("cp ${shellQuote(source.path)} ${shellQuote(target.path)}\n")
                 }
-                script.append("cp ${shellQuote(source.path)} ${shellQuote(target.path)}\n")
                 requireShell().execOk(script.toString())
-                "「${target.relativePath}」を置き換えました"
+                "${targets.size} 件を置き換えました"
             },
             onSuccess = {
-                thumbnails.cacheFileFor(target).delete()
-                refreshList()
+                targets.forEach { thumbnails.cacheFileFor(it).delete() }
+                selectedFiles.clear()
+                loadPage()
             }
         )
     }
@@ -460,15 +544,15 @@ class MainActivity : AppCompatActivity() {
         val dialog = AlertDialog.Builder(this)
             .setView(view)
             .setPositiveButton("置き換え") { _, _ ->
-                selectedPaths.clear()
-                selectedPaths.add(item.path)
-                applyFilter()
+                selectedFiles.clear()
+                selectedFiles[item.path] = item
+                refreshAdapterSelection()
                 pickReplacement()
             }
             .setNeutralButton("保存") { _, _ ->
-                selectedPaths.clear()
-                selectedPaths.add(item.path)
-                applyFilter()
+                selectedFiles.clear()
+                selectedFiles[item.path] = item
+                refreshAdapterSelection()
                 saveSelected()
             }
             .setNegativeButton("閉じる", null)

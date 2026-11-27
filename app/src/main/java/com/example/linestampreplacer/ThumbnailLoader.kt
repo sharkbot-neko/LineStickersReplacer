@@ -26,16 +26,33 @@ class ThumbnailLoader(
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
     private val pending = Collections.synchronizedSet(HashSet<String>())
+    private var generation = 0
 
     fun shutdown() {
         executor.shutdownNow()
     }
 
     fun reset() {
+        generation++
         bitmaps.evictAll()
         pending.clear()
         cacheDir.deleteRecursively()
         cacheDir.mkdirs()
+    }
+
+    /**
+     * ページ移動時に呼ぶ。前ページの Bitmap とキャッシュファイルを破棄し、
+     * 進行中の読み込みが完了しても一覧に反映されないようにする。
+     */
+    fun preparePage(items: List<StickerFile>) {
+        generation++
+        bitmaps.evictAll()
+        pending.clear()
+        cacheDir.mkdirs()
+        val keep = items.map { cacheFileFor(it).name }.toSet()
+        cacheDir.listFiles()?.forEach { file ->
+            if (!keep.contains(file.name)) file.delete()
+        }
     }
 
     fun cacheFileFor(item: StickerFile): File {
@@ -63,14 +80,18 @@ class ThumbnailLoader(
     }
 
     fun loadLarge(item: StickerFile, callback: (Bitmap?) -> Unit) {
+        val requestedGeneration = generation
         executor.execute {
             val bitmap = ensureCached(item)?.let { decode(it, LARGE_SIZE) }
-            uiHandler.post { callback(bitmap) }
+            uiHandler.post {
+                if (requestedGeneration == generation) callback(bitmap)
+            }
         }
     }
 
     private fun request(item: StickerFile) {
         if (!pending.add(item.path)) return
+        val requestedGeneration = generation
         executor.execute {
             try {
                 ensureCached(item)
@@ -78,7 +99,11 @@ class ThumbnailLoader(
                 // 一覧の読み込み失敗は次の再描画で再試行される
             } finally {
                 pending.remove(item.path)
-                uiHandler.post { onCacheReady() }
+                if (requestedGeneration == generation) {
+                    uiHandler.post { onCacheReady() }
+                } else {
+                    cacheFileFor(item).delete()
+                }
             }
         }
     }
